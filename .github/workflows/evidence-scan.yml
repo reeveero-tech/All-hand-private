@@ -1,0 +1,105 @@
+# Detailed supply-chain evidence for reeveero-tech/All-hand (public), archived privately.
+# Policy: All-hand docs/security/VULN_POLICY.md section 5; retention: policies/RETENTION.md.
+name: evidence-scan
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "commit SHA or branch of reeveero-tech/All-hand to scan"
+        default: main
+  schedule:
+    - cron: "17 3 * * 1"   # weekly, Monday 03:17 UTC: re-scan main against the fresh vulnerability DB
+permissions:
+  contents: read
+concurrency:
+  group: evidence-scan
+  cancel-in-progress: false
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # only this job, only to push the `evidence` branch
+    env:
+      SYFT_VERSION: "1.57.2"
+      SYFT_SHA256: "ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b"
+      GRYPE_VERSION: "0.122.1"
+      GRYPE_SHA256: "f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538"
+    steps:
+      - name: check out the public code (anonymous read, no token for that repository)
+        uses: actions/checkout@v4
+        with:
+          repository: reeveero-tech/All-hand
+          ref: ${{ inputs.ref || 'main' }}
+          path: src
+          persist-credentials: false
+      - name: check out the evidence branch of this repository
+        uses: actions/checkout@v4
+        with:
+          ref: evidence
+          path: ev
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install syft and grype (pinned version, checksum verified)
+        run: |
+          set -euo pipefail
+          for t in syft grype; do
+            up=$(echo "$t" | tr a-z A-Z); v="${up}_VERSION"; s="${up}_SHA256"
+            mkdir -p "$RUNNER_TEMP/$t" && cd "$RUNNER_TEMP/$t"
+            curl -fsSL -o "$t.tar.gz" "https://github.com/anchore/$t/releases/download/v${!v}/${t}_${!v}_linux_amd64.tar.gz"
+            echo "${!s}  $t.tar.gz" | sha256sum -c -
+            tar -xzf "$t.tar.gz" "$t"
+            echo "$RUNNER_TEMP/$t" >> "$GITHUB_PATH"
+          done
+      - name: SBOM + scans, bound to commit SHA and image digests
+        run: |
+          set -euo pipefail
+          sha=$(git -C src rev-parse HEAD); ts=$(date -u +%Y%m%dT%H%M%SZ)
+          out="$RUNNER_TEMP/out"; mkdir -p "$out"
+          echo "SHA=$sha" >> "$GITHUB_ENV"; echo "TS=$ts" >> "$GITHUB_ENV"
+          syft scan dir:src -q --exclude './.git/**' --exclude './ui/node_modules/**' -o cyclonedx-json="$out/source.cdx.json"
+          grype db update -q
+          grype db status -o json > "$out/grype-db-status.json" || echo '{}' > "$out/grype-db-status.json"
+          grype "sbom:$out/source.cdx.json" -q -o json > "$out/source.grype.json"
+          targets="--target source@${sha}=source=$out/source.grype.json"
+          if [ -f src/security/scan-targets.json ]; then
+            i=0
+            for img in $(python3 -c "import json;print(' '.join(json.load(open('src/security/scan-targets.json'))['registry_images']))"); do
+              i=$((i+1))
+              syft scan "registry:${img}" --platform linux/amd64 -q -o cyclonedx-json="$out/img${i}.cdx.json"
+              grype "sbom:$out/img${i}.cdx.json" -q -o json > "$out/img${i}.grype.json"
+              echo "img${i}  ${img}" >> "$out/images.txt"
+              targets="$targets --target ${img}=image=$out/img${i}.grype.json"
+            done
+          fi
+          if [ -f src/app/vuln_gate.py ]; then
+            (cd src && python -m app.vuln_gate --commit "$sha" $targets \
+               --summary-json "$out/gate-summary.json" --summary-md "$out/gate-summary.md") && rc=0 || rc=$?
+            echo "$rc" > "$out/gate-exit-code"
+          fi
+          python3 - "$out" "$sha" "$ts" <<'PY'
+          import hashlib, json, os, sys
+          out, sha, ts = sys.argv[1:4]
+          files = {n: hashlib.sha256(open(os.path.join(out, n), "rb").read()).hexdigest() for n in sorted(os.listdir(out))}
+          man = {"repository": "reeveero-tech/All-hand", "commit": sha, "scanned_at": ts,
+                 "tools": {"syft": os.environ["SYFT_VERSION"], "grype": os.environ["GRYPE_VERSION"]},
+                 "files": {(n + ".gz" if n.endswith(".json") else n): d for n, d in files.items()},
+                 "workflow_run": f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"}
+          json.dump(man, open(os.path.join(out, "manifest.json.tmp"), "w"), indent=2, sort_keys=True)
+          PY
+          gzip -9n "$out"/*.json
+          mv "$out/manifest.json.tmp" "$out/manifest.json"
+          [ -f "$out/gate-summary.md" ] && cat "$out/gate-summary.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: archive on the evidence branch (append-only directory per commit and timestamp)
+        run: |
+          set -euo pipefail
+          dest="ev/scans/${SHA}/${TS}"
+          test ! -e "$dest"
+          mkdir -p "$dest" && cp "$RUNNER_TEMP"/out/* "$dest"/
+          cd ev
+          git config user.name "agos-evidence-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "scans/${SHA}/${TS}"
+          git commit -q -m "evidence: scans for reeveero-tech/All-hand@${SHA} at ${TS}"
+          git push -q origin HEAD:evidence
+          du -sh .git | tee -a "$GITHUB_STEP_SUMMARY"
